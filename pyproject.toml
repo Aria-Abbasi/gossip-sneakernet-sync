@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gossip-sneakernet-sync"
+version = "0.1.0"
+description = "Offline-first mesh notebook with a signed Merkle-DAG, LAN sync, encrypted sneakernet bundles and QR fountain transport."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "Aria Abbasi", email = "89128045+Aria-Abbasi@users.noreply.github.com" },
+]
+keywords = ["merkle-dag", "offline-first", "ed25519", "fountain-code", "sneakernet"]
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+  "cryptography>=41",
+]
+
+[project.optional-dependencies]
+lan = ["zeroconf>=0.130"]
+test = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+mesh = "mesh.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mesh*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,35 @@
+# secrets and local configuration
+.env
+.env.*
+!.env.example
+identity.key
+*.sneakernet
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+.venv/
+venv/
+
+# databases and node data
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# node/web tooling (the frontend is server-rendered; kept for tooling)
+node_modules/
+npm-debug.log*
+
+# editors and OS
+.DS_Store
+.idea/
+.vscode/
