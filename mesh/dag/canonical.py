@@ -18,6 +18,9 @@ HASH_HEX_LEN = 64
 SIGNATURE_HEX_LEN = 128
 MAX_REFS = 64
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
+# Well inside SQLite's signed 64-bit integer range, so a signed but absurd timestamp cannot
+# overflow storage or transport arithmetic.
+MAX_TIMESTAMP = 2**53
 
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SIG_RE = re.compile(r"^[0-9a-f]{128}$")
@@ -139,6 +142,10 @@ def validate_node_shape(node: Mapping[str, Any]) -> str:
     ts = node["ts"]
     if not isinstance(ts, int) or isinstance(ts, bool) or ts <= 0:
         raise CanonicalError("node timestamp must be a positive integer")
+    if ts > MAX_TIMESTAMP:
+        # A signed but absurd timestamp would overflow SQLite's integer range downstream, so it is
+        # rejected at the shape boundary rather than at the first arithmetic that touches it.
+        raise CanonicalError("node timestamp is outside the supported range")
     signature = node.get("sig")
     if signature is not None and not (isinstance(signature, str) and _SIG_RE.match(signature)):
         raise CanonicalError("node signature must be 128 lowercase hex characters")
