@@ -1,5 +1,13 @@
 """Peer transports: LAN sockets, sneakernet bundles and QR fountains."""
 
+from .qr_fountain import (
+    FountainDecoder,
+    FountainEncoder,
+    FrameError,
+    IncompleteError,
+    decode_frames,
+    encode_frames,
+)
 from .sneakernet_bundle import (
     BundleAuthError,
     BundleError,
@@ -9,22 +17,14 @@ from .sneakernet_bundle import (
     import_bundle,
     inspect_bundle,
 )
-from .qr_fountain import (
-    FrameError,
-    FountainDecoder,
-    FountainEncoder,
-    IncompleteError,
-    decode_frames,
-    encode_frames,
-)
 
 __all__ = [
     "BundleAuthError",
     "BundleError",
     "BundleFormatError",
-    "FrameError",
     "FountainDecoder",
     "FountainEncoder",
+    "FrameError",
     "IncompleteError",
     "build_bundle_bytes",
     "decode_frames",

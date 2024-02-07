@@ -14,13 +14,14 @@ import re
 import socket
 import struct
 import threading
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
+from ..crypto.identity import Identity
 from ..dag.canonical import canonical_bytes
 from ..dag.merkle_store import MerkleStore, SyncSession
-from ..crypto.identity import Identity
 
 try:  # pragma: no cover - exercised only when zeroconf is installed
     from zeroconf import ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
@@ -31,8 +32,9 @@ except Exception:  # pragma: no cover - optional dependency or platform issue
     Zeroconf = None  # type: ignore[assignment]
 
 __all__ = [
-    "LanUnavailable",
     "MAX_FRAME_BYTES",
+    "ZEROCONF_AVAILABLE",
+    "LanUnavailable",
     "Peer",
     "PeerAdvertiser",
     "PeerBrowser",
@@ -44,13 +46,13 @@ __all__ = [
     "start_peer_server",
     "sync_with_peer",
     "write_frame",
-    "ZEROCONF_AVAILABLE",
 ]
 
 LOGGER = logging.getLogger(__name__)
 MAX_FRAME_BYTES = 1_048_576
 IDLE_TIMEOUT = 10.0
 MESSAGE_TYPES = frozenset({"hello", "hello_ack", "want", "nodes", "done", "error"})
+MAX_INBOUND_NODES = 50_000
 
 
 class LanUnavailable(RuntimeError):
@@ -137,7 +139,7 @@ class PeerAdvertiser:
     def txt(self) -> dict[str, str]:
         return {"id": self.peer_id, "ver": self.version, "proto": self.protocol}
 
-    def start(self) -> "PeerAdvertiser":
+    def start(self) -> PeerAdvertiser:
         if not ZEROCONF_AVAILABLE:
             raise LanUnavailable(
                 "zeroconf is not available; install the lan extra or run with MESH_MDNS=0"
@@ -169,7 +171,7 @@ class PeerAdvertiser:
         self._zeroconf = None
         self._info = None
 
-    def __enter__(self) -> "PeerAdvertiser":
+    def __enter__(self) -> PeerAdvertiser:
         return self.start()
 
     def __exit__(self, *exc_info: object) -> None:
@@ -186,7 +188,7 @@ class PeerBrowser(ServiceListener if ZEROCONF_AVAILABLE else object):  # type: i
         self._zeroconf: Any = None
         self._browser: Any = None
 
-    def start(self) -> "PeerBrowser":
+    def start(self) -> PeerBrowser:
         if not ZEROCONF_AVAILABLE:
             raise LanUnavailable(
                 "zeroconf is not available; install the lan extra or run with MESH_MDNS=0"
@@ -212,7 +214,7 @@ class PeerBrowser(ServiceListener if ZEROCONF_AVAILABLE else object):  # type: i
     def _remember(self, info: Any) -> None:
         try:
             addresses = info.parsed_addresses()
-        except Exception:
+        except Exception:  # noqa: BLE001 - an optional dependency may fail in any way
             addresses = []
         hosts = [address for address in addresses if ":" not in address] or addresses
         if not hosts:
@@ -299,7 +301,7 @@ async def read_frame(
         raise ProtocolError("timeout must be positive")
     try:
         header = await asyncio.wait_for(reader.readexactly(4), timeout)
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise ProtocolError("timed out waiting for a frame") from exc
     except asyncio.IncompleteReadError as exc:
         raise ProtocolError("peer closed before sending a frame header") from exc
@@ -310,7 +312,7 @@ async def read_frame(
         raise ProtocolError("peer announced a frame larger than 1 MiB")
     try:
         payload = await asyncio.wait_for(reader.readexactly(length), timeout)
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise ProtocolError("timed out waiting for a frame body") from exc
     except asyncio.IncompleteReadError as exc:
         raise ProtocolError("peer closed mid-frame") from exc
@@ -334,6 +336,7 @@ async def _send_outgoing(
     session: SyncSession,
     peer_heads: Sequence[str],
     peer_heights: Mapping[str, int] | None,
+    peer_frontier: Mapping[str, Sequence[str]] | None,
     batch_size: int,
 ) -> int:
     """Stream this side's missing nodes and terminate with a done frame.
@@ -343,7 +346,7 @@ async def _send_outgoing(
     """
 
     sent = 0
-    for batch in session.diff_batches(peer_heads, peer_heights):
+    for batch in session.diff_batches(peer_heads, peer_heights, peer_frontier):
         await write_frame(writer, {"type": "nodes", "nodes": batch})
         sent += len(batch)
     await write_frame(writer, {"type": "done", "nodes": sent})
@@ -389,6 +392,7 @@ class PeerServer:
                     session,
                     peer_heads,
                     hello.get("heights"),
+                    hello.get("frontier"),
                     self.batch_size,
                 )
             )
@@ -402,6 +406,11 @@ class PeerServer:
                         await self._send_error(writer, "bad_nodes", "nodes must be a list")
                         return
                     incoming.extend(batch)
+                    if len(incoming) > MAX_INBOUND_NODES:
+                        # A peer controls how many nodes it streams, so the ceiling has to be on the
+                        # accumulated set rather than on a single frame.
+                        await self._send_error(writer, "too_many_nodes", "batch too large")
+                        return
                 elif kind == "want":
                     await self._send_requested(writer, message.get("ids", []))
                 elif kind == "done":
@@ -419,7 +428,7 @@ class PeerServer:
             LOGGER.warning("peer protocol error: %s", exc)
             with suppress(Exception):
                 await self._send_error(writer, "protocol_error", str(exc))
-        except (ConnectionError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+        except (TimeoutError, ConnectionError, asyncio.IncompleteReadError):
             LOGGER.warning("peer connection dropped")
         finally:
             if sender is not None:
@@ -496,7 +505,7 @@ async def sync_with_peer(
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, int(port)), timeout
         )
-    except (OSError, asyncio.TimeoutError) as exc:
+    except (TimeoutError, OSError) as exc:
         raise ProtocolError(f"cannot connect to {host}:{port}: {exc}") from exc
     session = SyncSession(store, batch_size=batch_size)
     sender: asyncio.Task[int] | None = None
@@ -518,6 +527,7 @@ async def sync_with_peer(
                 session,
                 peer_heads,
                 ack.get("heights"),
+                ack.get("frontier"),
                 session.batch_size,
             )
         )

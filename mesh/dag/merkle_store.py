@@ -11,8 +11,9 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any
 
 from ..crypto.identity import Identity, IdentityError, SignatureError, verify_node
 from .canonical import (
@@ -152,7 +153,7 @@ class MerkleStore:
         with self._lock:
             self._conn.close()
 
-    def __enter__(self) -> "MerkleStore":
+    def __enter__(self) -> MerkleStore:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -471,7 +472,7 @@ def latest_node(nodes: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
 def message_order(nodes: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Total order for chat messages by (timestamp, id)."""
 
-    return sorted(list(nodes), key=lambda node: (int(node["ts"]), node["id"]))
+    return sorted((nodes), key=lambda node: (int(node["ts"]), node["id"]))
 
 
 def file_winner(nodes: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -505,10 +506,17 @@ class SyncSession:
             "type": "hello",
             "heads": [head["id"] for head in heads],
             "heights": {head["id"]: head["height"] for head in heads},
+            # Each head's parents, so a peer that does not hold the head itself can still prune
+            # the history behind it instead of being sent the whole graph.
+            "frontier": {
+                head["id"]: list(self.store.get(head["id"])["refs"]) for head in heads
+            },
             "count": self.store.node_count(),
         }
 
-    def peer_known(self, have_heads: Iterable[str]) -> set[str]:
+    def peer_known(
+        self, have_heads: Iterable[str], have_frontier: Mapping[str, Sequence[str]] | None = None
+    ) -> set[str]:
         """Ids the peer is known to hold.
 
         Head ids count as known even when this store cannot resolve them; for
@@ -519,6 +527,14 @@ class SyncSession:
         known: set[str] = set()
         for head in have_heads:
             known.add(head)
+        if have_frontier:
+            # A peer node we do not hold is still anchored to parents we may; pruning their
+            # ancestor closure is what stops a one-node delta from resending the whole prefix.
+            for parents in have_frontier.values():
+                for parent in parents:
+                    if self.store.contains(parent):
+                        for node in self.store.ancestors(parent):
+                            known.add(node["id"])
         for head in have_heads:
             if not self.store.contains(head):
                 continue
@@ -530,24 +546,27 @@ class SyncSession:
         self,
         have_heads: Iterable[str],
         have_heights: Mapping[str, int] | None = None,
+        have_frontier: Mapping[str, Sequence[str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Nodes reachable from local heads that the peer does not hold.
 
         The result is ordered parents-first; transports may slice it into
-        batches of at most 200 nodes. `have_heights` is accepted so transports
-        can carry the full peer summary; pruning uses exact ids rather than
-        heights, so no needed node is ever skipped.
+        batches of at most 200 nodes. Pruning uses exact ids: the peer's heads,
+        plus the ancestors of any parent those heads name. `have_heights` is
+        accepted so a transport can carry the full peer summary, but it is not
+        used to guess what the peer holds.
         """
 
-        known = self.peer_known(list(have_heads))
+        known = self.peer_known(list(have_heads), have_frontier)
         return [node for node in self.store.walk() if node["id"] not in known]
 
     def diff_batches(
         self,
         have_heads: Iterable[str],
         have_heights: Mapping[str, int] | None = None,
+        have_frontier: Mapping[str, Sequence[str]] | None = None,
     ) -> Iterator[list[dict[str, Any]]]:
-        nodes = self.diff(have_heads, have_heights)
+        nodes = self.diff(have_heads, have_heights, have_frontier)
         for offset in range(0, len(nodes), self.batch_size):
             yield nodes[offset : offset + self.batch_size]
 
@@ -571,8 +590,12 @@ def sync_sessions(
         rounds += 1
         local_hello = local.hello()
         remote_hello = remote.hello()
-        to_remote = local.diff(remote_hello["heads"], remote_hello["heights"])
-        to_local = remote.diff(local_hello["heads"], local_hello["heights"])
+        to_remote = local.diff(
+            remote_hello["heads"], remote_hello["heights"], remote_hello.get("frontier")
+        )
+        to_local = remote.diff(
+            local_hello["heads"], local_hello["heights"], local_hello.get("frontier")
+        )
         applied_remote = remote.apply(to_remote)
         applied_local = local.apply(to_local)
         sent += len(applied_remote)

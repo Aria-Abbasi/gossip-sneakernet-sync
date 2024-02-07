@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 NODE_VERSION = 1
 NODE_TYPES = frozenset({"note", "message", "file", "merge"})

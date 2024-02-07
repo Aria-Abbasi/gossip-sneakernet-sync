@@ -24,12 +24,14 @@ import json
 import os
 import struct
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..crypto.identity import IdentityError, verify_node
 from ..dag.canonical import (
     CanonicalError,
     blake2b_256_hex,
@@ -42,7 +44,6 @@ from ..dag.merkle_store import (
     MerkleStore,
     MissingParentError,
 )
-from ..crypto.identity import IdentityError, verify_node
 
 __all__ = [
     "BundleAuthError",

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -56,17 +57,17 @@ class Identity:
         self.public_hex = self.public_bytes.hex()
 
     @classmethod
-    def generate(cls) -> "Identity":
+    def generate(cls) -> Identity:
         """Create a fresh identity from the operating system CSPRNG."""
 
         return cls(os.urandom(SEED_SIZE))
 
     @classmethod
-    def from_seed(cls, seed: bytes) -> "Identity":
+    def from_seed(cls, seed: bytes) -> Identity:
         return cls(seed)
 
     @classmethod
-    def load(cls, path: str | Path) -> "Identity":
+    def load(cls, path: str | Path) -> Identity:
         """Load a raw seed from *path* without ever echoing it."""
 
         file_path = Path(path).expanduser()
@@ -77,7 +78,7 @@ class Identity:
         return cls(seed)
 
     @classmethod
-    def load_or_create(cls, path: str | Path) -> "Identity":
+    def load_or_create(cls, path: str | Path) -> Identity:
         """Load the identity at *path*, generating and saving one if absent."""
 
         file_path = Path(path).expanduser()

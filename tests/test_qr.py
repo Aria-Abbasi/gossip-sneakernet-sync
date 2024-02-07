@@ -9,9 +9,9 @@ import random
 import pytest
 
 from mesh.transport.qr_fountain import (
-    FrameError,
     FountainDecoder,
     FountainEncoder,
+    FrameError,
     IncompleteError,
     decode_frames,
     encode_frames,
@@ -36,7 +36,7 @@ def test_fountain_roundtrip_with_duplicates_and_shuffle():
 
 def test_forty_percent_loss_with_foreign_session_frames():
     payload = bytes((index * 37) % 256 for index in range(4096))
-    encoder = FountainEncoder(payload, block_size=256, overhead=3.0, session_id=b"primary1")
+    encoder = FountainEncoder(payload, block_size=256, session_id=b"primary1")
     frames = encoder.frames()
     dropped = {index for index in range(len(frames)) if index % 5 in {0, 1}}
     kept = [frame for index, frame in enumerate(frames) if index not in dropped]
@@ -69,6 +69,19 @@ def test_corrupted_frames_are_rejected_by_crc():
         decoder.add_frame(bad_text)
     with pytest.raises(FrameError):
         parse_frame("not base64 at all!!")
+
+
+@pytest.mark.parametrize("offset", [15, 16], ids=["k", "seed"])
+def test_corrupted_header_is_discarded_during_decode(offset):
+    payload = bytes(range(128))
+    frames = encode_frames(payload, block_size=64, session_id=b"header01")
+    text = frames[0]
+    damaged = bytearray(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+    damaged[offset] ^= 0x02
+    bad_text = base64.urlsafe_b64encode(damaged).decode("ascii").rstrip("=")
+    with pytest.raises(FrameError, match="checksum mismatch"):
+        parse_frame(bad_text)
+    assert decode_frames([bad_text, *frames]) == payload
 
 
 def test_frame_layout_session_filtering_and_incomplete_decode():

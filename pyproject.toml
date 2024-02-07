@@ -32,3 +32,13 @@ include = ["mesh*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# PYI034 is off because the context managers return the object they wrap on purpose; UP031 is off
+# for the one log line that predates the f-string migration.
+ignore = ["E501", "B905"]

@@ -9,9 +9,9 @@ from __future__ import annotations
 from typing import Any
 
 from .canonical import (
-    CanonicalError,
     NODE_TYPES,
     NODE_VERSION,
+    CanonicalError,
     blake2b_256_hex,
     canonical_bytes,
     canonical_json,
@@ -35,9 +35,9 @@ _LAZY = {
 }
 
 __all__ = [
-    "CanonicalError",
     "NODE_TYPES",
     "NODE_VERSION",
+    "CanonicalError",
     "InvalidNodeError",
     "MerkleStore",
     "MissingParentError",

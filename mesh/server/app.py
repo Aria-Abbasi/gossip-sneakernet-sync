@@ -7,11 +7,16 @@ DAG the API exposes. JSON endpoints mirror the page for scripting.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import html
+import logging
+import os
+import socket
 import threading
 import time
 import urllib.parse
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,12 +33,25 @@ from ..dag.merkle_store import (
     latest_node,
     message_order,
 )
-from ..transport.lan_mdns import sync_with_peer
+from ..transport.lan_mdns import (
+    MAX_INBOUND_NODES,
+    LanUnavailable,
+    PeerAdvertiser,
+    local_ip,
+    start_peer_server,
+    sync_with_peer,
+)
+from ..transport.qr_fountain import decode_frames, encode_frames
 from ..transport.sneakernet_bundle import export_bundle, import_bundle
 
 __all__ = ["PeerRegistry", "create_app"]
 
+LOGGER = logging.getLogger("mesh.server")
+
+WEB_DIST = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+
 MAX_TITLE = 120
+MAX_QR_FRAMES = 2_000
 MAX_BODY = 20_000
 MAX_PEERS = 64
 
@@ -174,7 +192,7 @@ def _render_page(
         for peer in peers
     ) or "<tr><td colspan=\"4\" class=\"empty\">No peers discovered or registered.</td></tr>"
     head_rows = "".join(
-        "<li><code>%s</code><span>height %s</span></li>"
+        "<li><code>%s</code><span>height %s</span></li>"  # noqa: UP031
         % (_escaped(head["id"][:20]), _escaped(head["height"]))
         for head in heads
     ) or "<li class=\"empty\">No heads yet.</li>"
@@ -290,10 +308,61 @@ def create_app(
         runtime.ensure_dirs()
         identity = ensure_identity(runtime.identity_path)
 
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        """Start the LAN peer listener next to the HTTP console.
+
+        The TCP sync protocol is the part of "mesh" that makes peers converge, so the shipped
+        service has to serve it; previously only the tests started it, which made the documented
+        `mesh sync --port` flow fail with a protocol error against the console port.
+        """
+        server = None
+        port = 0
+        advertiser = None
+        if runtime.lan_enabled:
+            server, port = await start_peer_server(
+                store,
+                identity,
+                runtime.lan_host,
+                runtime.lan_port,
+                idle_timeout=runtime.idle_timeout,
+            )
+            bound_ipv4 = next(
+                (sock.getsockname() for sock in server.sockets if sock.family == socket.AF_INET),
+                None,
+            )
+            if runtime.mdns and bound_ipv4:
+                address, port = bound_ipv4
+                try:
+                    advertiser = PeerAdvertiser(
+                        runtime.peer_name,
+                        port,
+                        peer_id=identity.public_hex[-16:],
+                        service_type=runtime.service_type,
+                        address=local_ip() if address == "0.0.0.0" else address,
+                    )
+                    advertiser.start()
+                    LOGGER.info("advertising %s on port %d", runtime.service_type, port)
+                except LanUnavailable as exc:
+                    LOGGER.warning("mDNS advertising unavailable: %s", exc)
+            LOGGER.info("peer listener on %s:%d", runtime.lan_host, port)
+        application.state.peer_port = port
+        application.state.peer_server = server
+        application.state.advertiser = advertiser
+        try:
+            yield
+        finally:
+            if advertiser is not None:
+                advertiser.stop()
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+
     app = FastAPI(
         title="gossip-sneakernet-sync",
         version="0.1.0",
         description="Offline-first mesh notebook with a signed Merkle-DAG.",
+        lifespan=lifespan,
     )
     registry = PeerRegistry()
     app.state.store = store
@@ -347,6 +416,8 @@ def create_app(
             "nodes": store.node_count(),
             "heads": len(store.heads()),
             "mdns": runtime.mdns,
+            "peer_port": getattr(app.state, "peer_port", 0),
+            "peer_host": runtime.lan_host,
             "uptime": round(time.time() - app.state.started_at, 3),
         }
 
@@ -460,6 +531,69 @@ def create_app(
         registry.record_sync(name, host, port, result)
         return result
 
+    if WEB_DIST.is_dir():
+        from fastapi.staticfiles import StaticFiles
+
+        app.mount("/app", StaticFiles(directory=WEB_DIST, html=True), name="pwa")
+
+    @app.post("/api/qr/encode")
+    async def qr_encode(request: Request) -> dict[str, Any]:
+        """Turn a payload into fountain-coded QR frames for the browser transmitter."""
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="body must be valid JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="body must be a JSON object")
+        raw = body.get("payload_b64")
+        if not isinstance(raw, str) or not raw:
+            raise HTTPException(status_code=422, detail="payload_b64 must be a non-empty string")
+        try:
+            payload = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="payload_b64 is not valid base64") from exc
+        if len(payload) > 256 * 1024:
+            raise HTTPException(status_code=413, detail="payload exceeds the 256 KiB QR ceiling")
+        block_size = body.get("block_size", runtime.qr_block_size)
+        overhead = body.get("overhead", runtime.qr_overhead)
+        if type(block_size) is not int or not 16 <= block_size <= 1024:
+            raise HTTPException(status_code=422, detail="block_size must be within [16, 1024]")
+        if type(overhead) not in (int, float) or not 1.05 <= overhead <= 4.0:
+            raise HTTPException(status_code=422, detail="overhead must be within [1.05, 4.0]")
+        session_id = os.urandom(8)
+        frames = encode_frames(
+            payload, block_size=block_size, overhead=overhead, session_id=session_id
+        )
+        return {
+            "frames": frames,
+            "session_id": session_id.hex(),
+            "bytes": len(payload),
+            "fps": runtime.qr_fps,
+        }
+
+    @app.post("/api/qr/decode")
+    async def qr_decode(request: Request) -> dict[str, Any]:
+        """Decode frames collected by the browser camera into the original bytes."""
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="body must be valid JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="body must be a JSON object")
+        frames = body.get("frames")
+        if not isinstance(frames, list) or not frames:
+            raise HTTPException(status_code=422, detail="frames must be a non-empty list")
+        if len(frames) > MAX_QR_FRAMES:
+            raise HTTPException(status_code=413, detail="too many frames in one request")
+        texts = [frame for frame in frames if isinstance(frame, str)]
+        if not texts:
+            raise HTTPException(status_code=422, detail="frames must contain strings")
+        try:
+            payload = decode_frames(texts)
+        except Exception as exc:  # noqa: BLE001 - every decoder failure is a client error
+            raise HTTPException(status_code=422, detail=f"frames could not be decoded: {exc}") from exc
+        return {"payload_b64": base64.b64encode(payload).decode("ascii"), "bytes": len(payload)}
+
     @app.post("/api/bundle/export")
     async def bundle_export(request: Request) -> dict[str, Any]:
         payload = await request.json()
@@ -512,15 +646,39 @@ def create_app(
             ack = session.hello()
             ack["type"] = "hello_ack"
             await websocket.send_json(ack)
-            for batch in session.diff_batches(heads, hello.get("heights")):
-                await websocket.send_json({"type": "nodes", "nodes": batch})
-            await websocket.send_json({"type": "done", "nodes": len(session.diff(heads))})
+            frontier = hello.get("frontier")
+            if frontier is not None and (
+                not isinstance(frontier, dict)
+                or any(
+                    not isinstance(key, str)
+                    or not isinstance(value, list)
+                    or any(not isinstance(item, str) for item in value)
+                    for key, value in frontier.items()
+                )
+            ):
+                await websocket.send_json(
+                    {"type": "error", "code": "bad_hello", "detail": "frontier must map ids to id lists"}
+                )
+                await websocket.close(code=1002)
+                return
+            offered = session.diff(heads, hello.get("heights"), frontier)
+            for offset in range(0, len(offered), session.batch_size):
+                await websocket.send_json(
+                    {"type": "nodes", "nodes": offered[offset : offset + session.batch_size]}
+                )
+            await websocket.send_json({"type": "done", "nodes": len(offered)})
             incoming: list[dict[str, Any]] = []
             while True:
                 message = await websocket.receive_json()
                 kind = message.get("type") if isinstance(message, dict) else None
                 if kind == "nodes" and isinstance(message.get("nodes"), list):
                     incoming.extend(message["nodes"])
+                    if len(incoming) > MAX_INBOUND_NODES:
+                        await websocket.send_json(
+                            {"type": "error", "code": "too_many_nodes", "detail": "batch too large"}
+                        )
+                        await websocket.close(code=1009)
+                        return
                 elif kind == "done":
                     break
                 else:

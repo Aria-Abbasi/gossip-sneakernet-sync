@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from mesh.crypto.identity import Identity
 from mesh.dag.merkle_store import (
     InvalidNodeError,
     MerkleStore,
@@ -45,6 +46,38 @@ def branch(store: MerkleStore, identity, parent: str, label: str, count: int = 1
         nodes.append(node)
         refs = [node["id"]]
     return nodes
+
+
+def test_unknown_peer_head_does_not_resend_the_shared_prefix(tmp_path):
+    """A peer node we do not hold is anchored to a parent we do; prune behind that parent."""
+    identity = Identity.from_seed(b"\x11" * 32)
+    local = MerkleStore(tmp_path / "local.db")
+    remote = MerkleStore(tmp_path / "remote.db")
+    nodes = shared_chain(local, identity, count=200)
+    for node in nodes:
+        remote.put(node)
+
+    local_session = SyncSession(local)
+    remote_session = SyncSession(remote)
+    hello = remote_session.hello()
+
+    # No frontier: the head is unknown, so the whole prefix is offered.
+    blind = local_session.diff(hello["heads"], hello["heights"])
+    assert len(blind) == 0  # the shared head is known here, so nothing is owed either way
+
+    peer_node = build_node(
+        "note", {"title": "peer-only"}, [nodes[-1]["id"]], identity, ts=1_700_000_900_000
+    )
+    remote.put(peer_node)
+    hello = remote_session.hello()
+    assert len(local_session.diff(hello["heads"], hello["heights"], hello["frontier"])) == 0
+
+    owed = remote_session.diff(
+        local_session.hello()["heads"],
+        local_session.hello()["heights"],
+        local_session.hello()["frontier"],
+    )
+    assert [node["id"] for node in owed] == [peer_node["id"]]
 
 
 def test_divergent_dag_sync_transfers_exactly_missing_nodes(store, other_store, alice, bob):

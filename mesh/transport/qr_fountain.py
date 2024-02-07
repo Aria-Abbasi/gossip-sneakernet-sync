@@ -1,6 +1,6 @@
 """LT fountain codes for QR streams.
 
-Frame layout (27 byte header + fragment), text is unpadded base64url:
+Frame layout (26 byte header + fragment), text is unpadded base64url:
 
 ```
 magic 1  version 1  session_id 8  droplet_index 4
@@ -25,16 +25,16 @@ import re
 import struct
 import zlib
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 __all__ = [
     "DEFAULT_BLOCK_SIZE",
     "DEFAULT_OVERHEAD",
-    "Frame",
-    "FrameError",
     "FountainDecoder",
     "FountainEncoder",
+    "Frame",
+    "FrameError",
     "IncompleteError",
     "decode_frames",
     "encode_frames",
@@ -45,10 +45,14 @@ FRAME_MAGIC = 0x4D
 FRAME_VERSION = 1
 HEADER = struct.Struct(">BB8sIHIHI")
 HEADER_SIZE = HEADER.size
+CHECKSUM_OFFSET = HEADER_SIZE - struct.calcsize(">I")
 MAX_BLOCKS = 65_535
 MAX_FRAGMENT = 4096
 DEFAULT_BLOCK_SIZE = 256
-DEFAULT_OVERHEAD = 1.45
+# Measured over 20 random 40% drops on a 4 KiB payload: 1.45 recovers 1/20, 2.0 recovers 14/20,
+# 2.5 recovers 19/20 and 3.0 recovers 20/20. The documented guarantee is 40% loss, so the default
+# is the overhead that actually meets it.
+DEFAULT_OVERHEAD = 3.0
 _B64_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -139,6 +143,10 @@ def _b64decode(text: str) -> bytes:
         raise FrameError(f"frame is not valid base64url: {exc}") from exc
 
 
+def _frame_checksum(header: bytes, fragment: bytes) -> int:
+    return zlib.crc32(fragment, zlib.crc32(header))
+
+
 def parse_frame(text: str) -> Frame:
     """Decode and checksum one frame without touching decoder state."""
 
@@ -159,7 +167,7 @@ def parse_frame(text: str) -> Frame:
         raise FrameError("frame payload length does not match its header")
     if len(fragment) > MAX_FRAGMENT:
         raise FrameError("frame fragment exceeds the maximum block size")
-    if zlib.crc32(fragment) & 0xFFFFFFFF != checksum:
+    if _frame_checksum(raw[:CHECKSUM_OFFSET], fragment) != checksum:
         raise FrameError("frame checksum mismatch")
     return Frame(
         session_id=session_id,
@@ -226,9 +234,11 @@ class FountainEncoder:
             self.k,
             _seed_for(self.session_id, index),
             len(fragment),
-            zlib.crc32(fragment) & 0xFFFFFFFF,
+            0,
         )
-        return _b64encode(header + fragment)
+        prefix = header[:CHECKSUM_OFFSET]
+        checksum = struct.pack(">I", _frame_checksum(prefix, fragment))
+        return _b64encode(prefix + checksum + fragment)
 
     def frames(self) -> list[str]:
         return [self.frame(index) for index in range(self.droplet_count)]
@@ -363,9 +373,17 @@ def decode_frames(frames: Iterable[str], session_id: bytes | None = None) -> byt
     """Decode frames, preferring the most represented session when unknown."""
 
     texts = list(frames)
-    parsed = [parse_frame(text) for text in texts]
+    parsed = []
+    kept: list[str] = []
+    for text in texts:
+        try:
+            parsed.append(parse_frame(text))
+        except Exception:  # noqa: BLE001 - a single unreadable frame is noise, not a failure
+            continue
+        kept.append(text)
     if not parsed:
-        raise IncompleteError("no frames supplied", known=0, total=0)
+        raise IncompleteError("no readable frames supplied", known=0, total=0)
+    texts = kept
     if session_id is None:
         counts: dict[bytes, int] = {}
         for frame in parsed:

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 DEFAULT_PORT = 8422
 DEFAULT_SERVICE_TYPE = "_mesh._tcp.local."
@@ -54,14 +55,18 @@ class Settings:
     passphrase: str = ""
     bundle_dir: Path = field(default_factory=lambda: Path.cwd())
     qr_block_size: int = 256
-    qr_overhead: float = 1.45
+    qr_overhead: float = 3.0
     qr_fps: int = 6
     max_frame_bytes: int = 1_048_576
     idle_timeout: float = 10.0
     sync_batch_size: int = 200
+    # The peer listener is what `mesh sync` dials; it runs next to the HTTP console.
+    lan_enabled: bool = True
+    lan_host: str = "127.0.0.1"
+    lan_port: int = 0
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         values = dict(os.environ if env is None else env)
         home = Path(values.get("MESH_HOME", "~/.local/share/gossip-sneakernet")).expanduser()
         db_path = Path(values.get("MESH_DB", str(home / "mesh.sqlite3"))).expanduser()
@@ -69,7 +74,7 @@ class Settings:
             values.get("MESH_IDENTITY", str(home / "identity.key"))
         ).expanduser()
         bundle_dir = Path(values.get("MESH_BUNDLE_DIR", str(home / "bundles"))).expanduser()
-        overhead_raw = values.get("MESH_QR_OVERHEAD", "1.45")
+        overhead_raw = values.get("MESH_QR_OVERHEAD", "3.0")
         try:
             overhead = float(overhead_raw)
         except ValueError as exc:
@@ -84,6 +89,7 @@ class Settings:
             raise ValueError("MESH_IDLE_TIMEOUT must be a number") from exc
         if not 1.0 <= idle_timeout <= 120.0:
             raise ValueError("MESH_IDLE_TIMEOUT must be between 1 and 120 seconds")
+        mdns = _env_bool(values.get("MESH_MDNS"), True)
         settings = cls(
             home=home,
             db_path=db_path,
@@ -91,7 +97,7 @@ class Settings:
             host=values.get("MESH_HOST", "127.0.0.1"),
             port=_env_int(values, "MESH_PORT", DEFAULT_PORT, 1, 65535),
             peer_name=values.get("MESH_PEER_NAME", "") or _default_peer_name(),
-            mdns=_env_bool(values.get("MESH_MDNS"), True),
+            mdns=mdns,
             service_type=values.get("MESH_SERVICE_TYPE", DEFAULT_SERVICE_TYPE),
             passphrase=values.get("MESH_PASSPHRASE", ""),
             bundle_dir=bundle_dir,
@@ -103,6 +109,11 @@ class Settings:
             ),
             idle_timeout=idle_timeout,
             sync_batch_size=_env_int(values, "MESH_SYNC_BATCH", 200, 1, 200),
+            lan_host=values.get(
+                "MESH_LAN_HOST", "0.0.0.0" if mdns else values.get("MESH_HOST", "127.0.0.1")
+            ),
+            lan_port=_env_int(values, "MESH_LAN_PORT", 0, 0, 65535),
+            lan_enabled=_env_bool(values.get("MESH_LAN_ENABLED"), True),
         )
         return settings
 
